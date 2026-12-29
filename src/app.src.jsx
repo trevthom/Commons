@@ -86,6 +86,69 @@ async function syncRoom(prefix, forceFull) {
   return next;
 }
 
+// ---------- live change hint (server-sent events) ----------
+// The server keeps one long-lived response open per device and writes a tiny
+// "change" event whenever its store moves on. The event carries no content: it
+// only says "there is something newer than you", and the app pulls as usual,
+// so a message sent on someone else's phone lands in well under a second
+// instead of waiting for the next poll. If the stream is blocked (some proxies
+// drop SSE), stops, or is unsupported, the polls carry on unchanged.
+const live = { seq: 0, subs: new Set(), src: null, session: null, gen: 0, retry: null, timer: null, again: false };
+const liveFire = () => { for (const fn of live.subs) { try { fn(); } catch {} } };
+const liveBump = (seq) => {
+  const n = Number(seq) || 0;
+  if (n === live.seq) return;
+  // A lower number means the server's store was replaced (or its data file was
+  // reset): adopt it as the new baseline, so hints keep working afterwards.
+  live.seq = n;
+  // Coalesce a burst: pull now, then at most once more when it settles, so five
+  // messages sent together cost one pull per device instead of five.
+  if (live.timer) { live.again = true; return; }
+  liveFire();
+  live.timer = setTimeout(() => {
+    live.timer = null;
+    if (live.again) { live.again = false; liveFire(); }
+  }, 250);
+};
+const liveSeqOf = (e) => { try { return JSON.parse(e.data).seq || 0; } catch { return 0; } };
+function liveDisconnect() {
+  live.gen++;
+  if (live.retry) { clearTimeout(live.retry); live.retry = null; }
+  if (live.src) { try { live.src.close(); } catch {} live.src = null; }
+}
+async function liveConnect(session) {
+  liveDisconnect();
+  live.session = session;
+  if (!session || typeof window.EventSource !== "function") return;
+  const gen = live.gen;
+  // EventSource cannot send headers, so the login key is exchanged for a
+  // short-lived ticket and only the ticket appears in the URL.
+  const t = await api.post("/api/stream/ticket", { key: session.key, sessionId: session.sessionId });
+  if (gen !== live.gen || !t || !t.ok || !t.ticket) return;
+  try {
+    const src = new window.EventSource("/api/stream?ticket=" + encodeURIComponent(t.ticket));
+    src.addEventListener("hello", (e) => liveBump(liveSeqOf(e)));
+    src.addEventListener("change", (e) => liveBump(liveSeqOf(e)));
+    // A dropped connection reconnects by itself (the server sends `retry`).
+    // A closed one means the ticket expired or the session rotated: ask for a
+    // fresh ticket shortly. The polls cover the gap either way.
+    src.addEventListener("error", () => {
+      if (src.readyState === 2) live.retry = setTimeout(() => liveConnect(live.session), 2000);
+    });
+    live.src = src;
+  } catch { live.src = null; }
+}
+// Runs `fn` whenever the server says something changed — the hook counterpart
+// of liveConnect. It subscribes to the event instead of bumping state, so a
+// hint re-runs the pull without re-rendering anything on its own.
+function useLiveEvent(fn) {
+  useEffect(() => {
+    const run = () => { try { fn(); } catch {} };
+    live.subs.add(run);
+    return () => { live.subs.delete(run); };
+  }, [fn]);
+}
+
 // ---------- session storage ----------
 // The session lives in localStorage so an installed PWA (or a closed tab)
 // opens straight back into the same account, and every tab shares one session.
@@ -182,6 +245,13 @@ function CommunityChat() {
     const t = setInterval(check, 4000); check();
     return () => { stop = true; clearInterval(t); };
   }, [session]);
+
+  // One live stream per signed-in account: the server pings this device when
+  // any device writes, so the app can pull immediately instead of on a tick.
+  useEffect(() => {
+    liveConnect(session);
+    return liveDisconnect;
+  }, [session && session.key, session && session.sessionId]);
 
   // The session is shared across tabs, so logging out in one logs the rest out.
   useEffect(() => {
@@ -301,6 +371,8 @@ function Home({ session, pendingInvite, clearInvite, onOpen, onLogout }) {
     if (isig !== inboxSig.current) { inboxSig.current = isig; setInbox(next); }
   }, [session.key]);
   useEffect(() => { refresh(); const t = setInterval(refresh, 4000); return () => clearInterval(t); }, [refresh]);
+  // A live hint means another device wrote something: pull now, not in 4s.
+  useLiveEvent(refresh);
   useEffect(() => { if (pendingInvite) setJoining(true); }, [pendingInvite]);
 
   // Groups are created server-side so a client can't hand itself ownership.
@@ -400,6 +472,7 @@ function GroupApp({ session, group, setGroup, tab, setTab, onLeave, onLogout }) 
     if (sig !== lastGroup.current) { lastGroup.current = sig; setGroup(g); }
   }, [group.id, session.key, setGroup, onLeave]);
   useEffect(() => { const t = setInterval(reloadGroup, 3000); return () => clearInterval(t); }, [reloadGroup]);
+  useLiveEvent(reloadGroup);
 
   if (needsName) return <UsernamePicker session={session} group={group} onSet={(g) => setGroup(g)} onLeave={onLeave} />;
 
@@ -569,6 +642,8 @@ function useItems(prefix, ms = 2500) {
     document.addEventListener("visibilitychange", onVisible);
     return () => { clearInterval(t); document.removeEventListener("visibilitychange", onVisible); };
   }, [poll, ms]);
+  // The server said another device wrote: pull the delta now.
+  useLiveEvent(poll);
   // A local edit (optimistic send/delete) that the next reload reconciles.
   const mutate = useCallback((fn) => {
     const next = fn(roomCache.get(prefix) || []);

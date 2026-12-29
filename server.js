@@ -4,6 +4,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { createRelay } = require("./relay"); // the Nostr relay at /relay (see NOSTR.md)
 
 const PORT = process.env.PORT || 8080;
 const PUBLIC = path.join(__dirname, "public");
@@ -54,6 +55,9 @@ const writeNow = () => {
 const persist = () => {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(writeNow, 100);
+  // Every write ends here, so this is also where connected devices are told
+  // that there is something new to pull (see /api/stream).
+  notifyLive();
 };
 // Flush pending writes on shutdown so the last messages aren't lost.
 const flush = () => {
@@ -118,6 +122,14 @@ const groupKey = (id) => "group:" + id;
 // every account (and therefore every login) on the server.
 const isAccountKey = (k) => typeof k === "string" && k.startsWith("account:");
 const isGroupKey = (k) => typeof k === "string" && k.startsWith("group:");
+// Meta records are the server's own bookkeeping: the sync sequence and the log
+// of deleted keys. Like accounts they are hidden from the generic read paths.
+const isMetaKey = (k) => typeof k === "string" && k.startsWith("meta:");
+// Relay events (relay:<event id>) are bookkeeping too: readable through the
+// Nostr relay at /relay, never through the generic /api/get, /api/mget or
+// /api/list endpoints. meta:relay holds the relay's own signing key.
+const isRelayKey = (k) => typeof k === "string" && k.startsWith("relay:");
+const hiddenKey = (k) => isAccountKey(k) || isMetaKey(k) || isRelayKey(k);
 
 // ===== AUTH =====
 // Every mutation must present the account key *and* its live session id. The
@@ -130,6 +142,82 @@ const sessionOk = (key, sessionId) => {
 };
 const isAdminOf = (g, key) => !!g && (g.ownerKey === key || (g.admins || []).includes(key));
 const memberName = (g, key) => (g && g.members[key] && g.members[key].username) || null;
+
+// ===== SYNC LOG =====
+// Every record the app can show carries a `seq`: one number from a single
+// server-side counter that only ever goes up. A device remembers the highest
+// seq it has seen and asks for everything above it — that is how two phones
+// that share a group catch up after one of them was asleep, and why no wall
+// clock is involved (two phones disagree about "now", and two messages can
+// share a millisecond).
+const seqOf = (v) => (v && typeof v.seq === "number" ? v.seq : 0);
+const headSeq = () => (typeof store["meta:seq"] === "number" ? store["meta:seq"] : 0);
+const bumpSeq = () => { const n = headSeq() + 1; store["meta:seq"] = n; return n; };
+// Give a record the next number and hand it back.
+const STAMP = (v) => { if (v && typeof v === "object") v.seq = bumpSeq(); return v; };
+// Deletions are logged too, so a device that was offline learns that a message
+// it still holds is gone instead of showing it forever. The log is capped; once
+// a device's cursor is older than the part still kept, /api/sync answers
+// `resync` and it drops its cache and pulls the whole history again.
+const DELETED_MAX = 4000;
+const deletedLog = () => (Array.isArray(store["meta:deleted"]) ? store["meta:deleted"] : []);
+// How far the log has been trimmed, per group. A numeric value is what an
+// earlier build wrote (one global floor); it is ignored rather than applied to
+// every group, because that turned one busy group into a resync for everybody.
+const deletedFloor = () => {
+  const f = store["meta:deletedFloor"];
+  return f && typeof f === "object" && !Array.isArray(f) ? f : {};
+};
+const noteEvent = (k, extra) => {
+  const seq = bumpSeq();
+  const log = deletedLog();
+  const row = { seq, key: String(k), at: now() };
+  if (extra && typeof extra === "object") Object.assign(row, extra);
+  log.push(row);
+  if (log.length > DELETED_MAX) {
+    const dropped = log.splice(0, log.length - DELETED_MAX);
+    const floor = { ...deletedFloor() };
+    for (const d of dropped) {
+      const gid = String(d.key).split(":")[1];
+      floor[gid] = Math.max(floor[gid] || 0, d.seq);
+    }
+    store["meta:deletedFloor"] = floor;
+  }
+  store["meta:deleted"] = log;
+  return seq;
+};
+// Devices watching /api/stream. A change event carries the new head, never
+// content, so an open stream can never leak a message its reader may not see.
+const liveSubs = new Set();
+const notifyLive = () => {
+  const seq = headSeq();
+  for (const res of liveSubs) {
+    if (res.writableEnded) { liveSubs.delete(res); continue; }
+    try { res.write(`event: change\ndata: {"seq":${seq}}\n\n`); } catch {}
+  }
+};
+// A browser's EventSource cannot send headers, so a stream is opened with a
+// ticket instead of the login key in the URL: POST the credentials, get 24 hex
+// characters, and put only that in the URL. A ticket is reusable (the stream
+// reconnects every minute or so) but short-lived, and rotating the session
+// invalidates it, because the stream re-checks the session on every connect.
+const streamTickets = new Map(); // ticket -> { key, sessionId, at }
+const TICKET_TTL = 3600000;
+const mintTicket = (key, sessionId) => {
+  const cutoff = now() - TICKET_TTL;
+  for (const [t, v] of streamTickets) if (v.at < cutoff) streamTickets.delete(t);
+  if (streamTickets.size > 500) streamTickets.delete(streamTickets.keys().next().value);
+  const ticket = crypto.randomBytes(12).toString("hex");
+  streamTickets.set(ticket, { key, sessionId, at: now() });
+  return ticket;
+};
+const ticketOf = (ticket) => {
+  const t = String(ticket || "");
+  const v = streamTickets.get(t);
+  if (!v) return null;
+  if (v.at < now() - TICKET_TTL) { streamTickets.delete(t); return null; }
+  return v;
+};
 
 // The reaction set the client offers; the server accepts exactly these, so the
 // store can never accumulate arbitrary keys. Keep in sync with `REACTIONS` in
@@ -166,16 +254,33 @@ const saveImage = (buf, w, h) => {
 // upload belongs to its uploader and community; unclaimed ones expire.
 const pendingImages = new Map(); // id -> { key, gid, image, at }
 const dropImage = (m) => { if (m && validImage(m.image)) fs.unlink(imageFile(m.image), () => {}); };
+let relay; // the Nostr relay instance, created below; dropMessage tells it when a message goes
 // Remove a chat message with everything that hangs off it: its picture file
 // and any pin. Callers persist.
 const dropMessage = (k) => {
   const m = store[k]; if (!m) return;
+  if (relay) relay.forgetMessage(k); // forget its relay copy, if any
   dropImage(m);
   delete store[k];
   const gid = k.split(":")[1];
   const g = store[groupKey(gid)];
-  if (g && Array.isArray(g.pins)) g.pins = g.pins.filter((pin) => pin.key !== k);
+  if (g && Array.isArray(g.pins)) {
+    const before = g.pins.length;
+    g.pins = g.pins.filter((pin) => pin.key !== k);
+    // The pin bar lives on the group document, so losing a pin has to reach
+    // other devices as well (their delta pull is keyed on the group's seq).
+    if (g.pins.length !== before) STAMP(g);
+  }
 };
+
+// ===== NOSTR RELAY =====
+// The relay at /relay (WebSocket, plus the NIP-11 document on a plain GET)
+// lives in relay.js. It gets this server's store and helpers, and keeps
+// Commons records and relay events in step through the hooks called below:
+// syncGroup, dropGroup, publishMessage, announceDelete, onEdit and
+// forgetMessage.
+relay = createRelay({ store, persist, now, stamp: STAMP, noteEvent, dropMessage, newId, memberName, groupKey });
+relay.init();
 
 // ===== 30-DAY EXPIRY =====
 // Every chat message (system notices included) and every forum post (with its
@@ -189,8 +294,8 @@ const sweepExpired = () => atomic(() => {
   for (const k of Object.keys(store)) {
     const m = store[k];
     if (!m || typeof m.ts !== "number" || m.ts >= cutoff) continue;
-    if (k.startsWith("msg:")) { dropMessage(k); n++; }
-    else if (k.startsWith("post:")) { dropImage(m); delete store[k]; n++; }
+    if (k.startsWith("msg:")) { noteEvent(k); dropMessage(k); n++; }
+    else if (k.startsWith("post:")) { noteEvent(k); dropImage(m); delete store[k]; n++; }
   }
   if (n) { persist(); console.log(`[commons] deleted ${n} message(s) and post(s) older than 30 days`); }
   const stale = now() - UPLOAD_TTL;
@@ -208,12 +313,33 @@ const sweepExpired = () => atomic(() => {
 sweepExpired();
 setInterval(sweepExpired, 3600000).unref();
 
+// A store written before the sync log existed has no `seq` values. Number the
+// records once, in the order they were written, so a device's very first
+// /api/sync?cursor=0 is complete and the counter never moves backwards. After
+// this the counter carries on from the highest number already issued.
+const backfillSeq = () => {
+  let max = 0;
+  for (const v of Object.values(store)) max = Math.max(max, seqOf(v));
+  if (max > headSeq()) store["meta:seq"] = max;
+  const rows = [];
+  for (const k of Object.keys(store)) {
+    if (!(k.startsWith("msg:") || k.startsWith("post:") || k.startsWith("group:"))) continue;
+    if (seqOf(store[k]) === 0) rows.push(k);
+  }
+  if (!rows.length) return;
+  rows.sort((a, b) => (store[a].ts || 0) - (store[b].ts || 0));
+  for (const k of rows) STAMP(store[k]);
+  console.log(`[commons] numbered ${rows.length} record(s) for sync`);
+  persist();
+};
+backfillSeq();
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   const p = url.pathname;
 
   if (req.method === "OPTIONS") {
-    res.writeHead(204, { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET,POST,DELETE,OPTIONS", "Access-Control-Allow-Headers": "Content-Type, X-Commons-Key, X-Commons-Session, X-Commons-Group" });
+    res.writeHead(204, { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET,POST,DELETE,OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Accept, X-Commons-Key, X-Commons-Session, X-Commons-Group" });
     return res.end();
   }
 
@@ -251,7 +377,9 @@ const server = http.createServer(async (req, res) => {
       const g = { id, name, createdAt: now(), ownerKey: key, admins: [key],
         members: { [key]: { username: null, joinedAt: now(), lastNameChange: 0 } },
         usernames: {}, banned: [], invite: newInvite(), inviteOnce: null, pins: [] };
-      store[groupKey(id)] = g; persist();
+      store[groupKey(id)] = STAMP(g);
+      relay.syncGroup(id, { create: true }); // publish the NIP-29 group state
+      persist();
       sendJSON(res, 200, { ok: true, group: g });
     });
   }
@@ -274,6 +402,8 @@ const server = http.createServer(async (req, res) => {
       if (!g.members[key]) {
         g.members[key] = { username: null, joinedAt: now(), lastNameChange: 0 };
         if (onceUsed) g.inviteOnce = null;   // burn the one-time code
+        STAMP(g);
+        relay.syncGroup(g.id, { create: false }); // the member list changed
         persist();
       }
       sendJSON(res, 200, { ok: true, group: g });
@@ -289,7 +419,7 @@ const server = http.createServer(async (req, res) => {
       const g = store[groupKey(gid)];
       if (!g) return sendJSON(res, 200, { ok: false, error: "not-found" });
       if (!g.members[key]) return sendJSON(res, 200, { ok: false, error: "not-member" });
-      g.inviteOnce = newInvite(); persist();
+      g.inviteOnce = newInvite(); STAMP(g); persist();
       sendJSON(res, 200, { ok: true, code: g.inviteOnce, group: g });
     });
   }
@@ -321,8 +451,9 @@ const server = http.createServer(async (req, res) => {
         // The rename notice is written here rather than by the client, so it
         // can't be forged, altered, or skipped.
         const nid = newId(), nts = now();
-        store[`msg:${gid}:general:${nts}:${nid}`] = { id: nid, ts: nts, system: true, text: `${oldName} changed their name to ${clean}` };
+        store[`msg:${gid}:general:${nts}:${nid}`] = STAMP({ id: nid, ts: nts, system: true, text: `${oldName} changed their name to ${clean}` });
       }
+      STAMP(g);
       persist();
       sendJSON(res, 200, { ok: true, group: g, changedFrom: isFirst ? null : oldName });
     });
@@ -339,6 +470,11 @@ const server = http.createServer(async (req, res) => {
       if (targetKey === g.ownerKey) return sendJSON(res, 200, { ok: false, error: "cant-remove-owner" });
       delete g.members[targetKey];
       g.admins = (g.admins || []).filter((k) => k !== targetKey);
+      STAMP(g);
+      // The removed member is no longer in the document, so log the event for
+      // their devices (they are excluded from the membership-scoped pull).
+      noteEvent(`evict:${gid}:${targetKey}`, { evict: { gid, key: targetKey } });
+      relay.syncGroup(gid, { create: false }); // the member list changed
       persist();
       sendJSON(res, 200, { ok: true, group: g });
     });
@@ -357,6 +493,8 @@ const server = http.createServer(async (req, res) => {
       g.admins = (g.admins || []).includes(targetKey)
         ? g.admins.filter((k) => k !== targetKey)
         : [...(g.admins || []), targetKey];
+      STAMP(g);
+      relay.syncGroup(gid, { create: false }); // the admin list changed
       persist();
       sendJSON(res, 200, { ok: true, group: g });
     });
@@ -374,6 +512,11 @@ const server = http.createServer(async (req, res) => {
       if (!g.banned.includes(targetKey)) g.banned.push(targetKey);
       delete g.members[targetKey];
       g.admins = (g.admins || []).filter((k) => k !== targetKey);
+      STAMP(g);
+      // The removed member is no longer in the document, so log the event for
+      // their devices (they are excluded from the membership-scoped pull).
+      noteEvent(`evict:${gid}:${targetKey}`, { evict: { gid, key: targetKey } });
+      relay.syncGroup(gid, { create: false }); // the member list changed
       persist();
       sendJSON(res, 200, { ok: true, group: g });
     });
@@ -386,10 +529,16 @@ const server = http.createServer(async (req, res) => {
       const g = store[groupKey(gid)];
       if (!g) return sendJSON(res, 200, { ok: false, error: "not-found" });
       if (g.ownerKey !== ownerKey) return sendJSON(res, 200, { ok: false, error: "not-owner" });
-      // remove the group doc + all its messages and forum posts
+      // Remove the group doc + all its messages and forum posts. Each removal
+      // is logged with the group's member list, because once the group document
+      // is gone a device can no longer tell from it that the group existed.
       for (const k of Object.keys(store)) {
-        if (k === groupKey(gid) || k.startsWith(`msg:${gid}:`) || k.startsWith(`post:${gid}:`)) { dropImage(store[k]); delete store[k]; }
+        if (k === groupKey(gid) || k.startsWith(`msg:${gid}:`) || k.startsWith(`post:${gid}:`)) {
+          noteEvent(k, k === groupKey(gid) ? { members: Object.keys(g.members || {}) } : null);
+          dropImage(store[k]); delete store[k];
+        }
       }
+      relay.dropGroup(gid); // every relay event that belonged to the group
       persist();
       sendJSON(res, 200, { ok: true });
     });
@@ -429,7 +578,9 @@ const server = http.createServer(async (req, res) => {
         if (par && !par.system) msg.replyTo = { key: pk, id: par.id, ts: par.ts, author: par.author, anon: !!par.anon };
       }
       const k = `msg:${gid}:general:${ts}:${id}`;
-      store[k] = msg; persist();
+      store[k] = STAMP(msg);
+      relay.publishMessage(k); // mirror it as a kind 9 event (skips anon/pictures/polls)
+      persist();
       sendJSON(res, 200, { ok: true, key: k, message: msg });
     });
   }
@@ -446,6 +597,8 @@ const server = http.createServer(async (req, res) => {
       const m = store[msgKey];
       if (m.author !== key && !isAdminOf(g, key)) return sendJSON(res, 200, { ok: false, error: "not-allowed" });
       // A pin (and a picture file) does not outlive its message.
+      relay.announceDelete(msgKey, key); // tell Nostr subscribers too, if it was mirrored
+      noteEvent(msgKey);
       dropMessage(msgKey);
       persist();
       sendJSON(res, 200, { ok: true });
@@ -478,6 +631,7 @@ const server = http.createServer(async (req, res) => {
       if (!had) m.reactions[emoji] = [...(m.reactions[emoji] || []), key];
       if (!Object.keys(m.reactions).length) delete m.reactions;
       m.updatedAt = now();
+      STAMP(m);
       persist();
       sendJSON(res, 200, { ok: true, key: msgKey, message: m });
     });
@@ -512,7 +666,7 @@ const server = http.createServer(async (req, res) => {
         if (par && !par.system) msg.replyTo = { key: pk, id: par.id, ts: par.ts, author: par.author, anon: !!par.anon };
       }
       const k = `msg:${gid}:general:${ts}:${id}`;
-      store[k] = msg; persist();
+      store[k] = STAMP(msg); persist();
       sendJSON(res, 200, { ok: true, key: k, message: msg });
     });
   }
@@ -545,6 +699,7 @@ const server = http.createServer(async (req, res) => {
       } else votes[optionId] = [...(votes[optionId] || []), key];
       m.poll.votes = votes;
       m.updatedAt = now();
+      STAMP(m);
       persist();
       sendJSON(res, 200, { ok: true, key: msgKey, message: m });
     });
@@ -567,7 +722,7 @@ const server = http.createServer(async (req, res) => {
       if (m.author !== key) return sendJSON(res, 200, { ok: false, error: "forbidden" });
       if (m.poll) return sendJSON(res, 200, { ok: false, error: "not-editable" }); // changing a question would change what people voted on
       if (!text && !m.image) return sendJSON(res, 200, { ok: false, error: "empty" });
-      if (text !== m.text) { m.text = text; m.editedAt = now(); m.updatedAt = m.editedAt; persist(); }
+      if (text !== m.text) { m.text = text; m.editedAt = now(); m.updatedAt = m.editedAt; STAMP(m); relay.onEdit(msgKey); persist(); }
       sendJSON(res, 200, { ok: true, key: msgKey, message: m });
     });
   }
@@ -586,7 +741,7 @@ const server = http.createServer(async (req, res) => {
       const id = newId(), ts = now();
       const post = { id, ts, title, text, anon, author: key, authorName: memberName(g, key), gid, replies: [] };
       const k = `post:${gid}:${ts}:${id}`;
-      store[k] = post; persist();
+      store[k] = STAMP(post); persist();
       sendJSON(res, 200, { ok: true, key: k, post });
     });
   }
@@ -607,7 +762,7 @@ const server = http.createServer(async (req, res) => {
       const po = store[postKey];
       if (po.author !== key) return sendJSON(res, 200, { ok: false, error: "forbidden" });
       if (!text) return sendJSON(res, 200, { ok: false, error: "empty" });
-      if (text !== po.text || title !== (po.title || "")) { po.title = title; po.text = text; po.editedAt = now(); po.updatedAt = po.editedAt; persist(); }
+      if (text !== po.text || title !== (po.title || "")) { po.title = title; po.text = text; po.editedAt = now(); po.updatedAt = po.editedAt; STAMP(po); persist(); }
       sendJSON(res, 200, { ok: true, key: postKey, post: po });
     });
   }
@@ -626,7 +781,7 @@ const server = http.createServer(async (req, res) => {
       if (!reply) return sendJSON(res, 200, { ok: false, error: "not-found" });
       if (reply.author !== key) return sendJSON(res, 200, { ok: false, error: "forbidden" });
       if (!text) return sendJSON(res, 200, { ok: false, error: "empty" });
-      if (text !== reply.text) { reply.text = text; reply.editedAt = now(); po.updatedAt = reply.editedAt; persist(); }
+      if (text !== reply.text) { reply.text = text; reply.editedAt = now(); po.updatedAt = reply.editedAt; STAMP(po); persist(); }
       sendJSON(res, 200, { ok: true, key: postKey, post: po });
     });
   }
@@ -641,6 +796,7 @@ const server = http.createServer(async (req, res) => {
       if (!postKey.startsWith(`post:${gid}:`) || !store[postKey]) return sendJSON(res, 200, { ok: false, error: "not-found" });
       const po = store[postKey];
       if (po.author !== key && !isAdminOf(g, key)) return sendJSON(res, 200, { ok: false, error: "not-allowed" });
+      noteEvent(postKey);
       delete store[postKey]; persist();
       sendJSON(res, 200, { ok: true });
     });
@@ -660,6 +816,7 @@ const server = http.createServer(async (req, res) => {
       const po = store[postKey];
       const reply = { id: newId(), ts: now(), text, anon, author: key, authorName: memberName(g, key), gid };
       po.replies = [...(po.replies || []), reply];
+      STAMP(po);
       persist();
       sendJSON(res, 200, { ok: true, post: po });
     });
@@ -679,6 +836,7 @@ const server = http.createServer(async (req, res) => {
       if (!reply) return sendJSON(res, 200, { ok: false, error: "not-found" });
       if (reply.author !== key && !isAdminOf(g, key)) return sendJSON(res, 200, { ok: false, error: "not-allowed" });
       po.replies = (po.replies || []).filter((r) => r.id !== replyId);
+      STAMP(po);
       persist();
       sendJSON(res, 200, { ok: true, post: po });
     });
@@ -730,15 +888,172 @@ const server = http.createServer(async (req, res) => {
       } else {
         g.pins = g.pins.filter((x) => x.key !== msgKey);
       }
+      STAMP(g);
       persist();
       sendJSON(res, 200, { ok: true, group: g });
     });
   }
 
+  // ===== SYNC (pull every group's newest records in one request) =====
+  // The multi-device primitive. A device sends the highest `seq` it has seen
+  // and gets back, for the groups *it is a member of*, everything numbered
+  // after that: the group documents, their chat messages and forum posts, and
+  // the keys that were deleted. One request catches up a phone that was off
+  // for a week however many communities it belongs to, and an idle device
+  // transfers nothing. Membership is checked here, unlike the open /api/mget.
+  if (p === "/api/sync" && req.method === "GET") {
+    const key = normKey(url.searchParams.get("key"));
+    const sessionId = url.searchParams.get("sessionId") || "";
+    const cursor = Math.max(0, Math.floor(Number(url.searchParams.get("cursor")) || 0));
+    const limit = Math.min(1000, Math.max(1, Math.floor(Number(url.searchParams.get("limit")) || 500)));
+    if (!sessionOk(key, sessionId)) return sendJSON(res, 200, { ok: false, error: "auth" });
+    const mine = new Set();
+    const groups = [];
+    for (const k of Object.keys(store)) {
+      if (!isGroupKey(k)) continue;
+      const g = store[k];
+      if (!g || !g.members || !g.members[key]) continue;
+      if ((g.banned || []).includes(key)) continue;
+      mine.add(g.id);
+      if (seqOf(g) > cursor) groups.push(k);
+    }
+    const pending = [];
+    for (const k of Object.keys(store)) {
+      if (!k.startsWith("msg:") && !k.startsWith("post:")) continue;
+      if (!mine.has(k.split(":")[1])) continue;
+      if (seqOf(store[k]) > cursor) pending.push(k);
+    }
+    pending.sort((a, b) => seqOf(store[a]) - seqOf(store[b]));
+    const truncated = pending.length > limit;
+    const take = truncated ? pending.slice(0, limit) : pending;
+    const removed = [];
+    const removedSet = new Set();
+    const deadGids = new Set();
+    const evicted = [];
+    let removedMax = 0;
+    const log = deletedLog();
+    for (const t of log) {
+      if (t.seq <= cursor) continue;
+      // A member who was removed or banned is no longer in any group document,
+      // so the event itself has to carry the news.
+      if (t.evict) {
+        // Only while they are still out: a member who was removed and then let
+        // back in must not be told to drop a group they belong to.
+        if (t.evict.key === key && !mine.has(t.evict.gid)) {
+          evicted.push(t.evict.gid);
+          removedMax = Math.max(removedMax, t.seq);
+        }
+        continue;
+      }
+      const tk = String(t.key);
+      const gid = tk.split(":")[1];
+      // A deleted group keeps its member list in the tombstone, since the group
+      // document that used to answer "am I a member?" is gone.
+      const shared = mine.has(gid) || (Array.isArray(t.members) && t.members.includes(key));
+      if (!shared) continue;
+      if (tk.startsWith("group:")) deadGids.add(gid);
+      removed.push(tk);
+      removedSet.add(tk);
+      removedMax = Math.max(removedMax, t.seq);
+    }
+    for (const t of log) {
+      if (t.seq <= cursor || t.evict) continue;
+      const tk = String(t.key);
+      if (deadGids.has(tk.split(":")[1]) && !removedSet.has(tk)) {
+        removed.push(tk);
+        removedSet.add(tk);
+        removedMax = Math.max(removedMax, t.seq);
+      }
+    }
+    // A device that has just joined a group has a cursor already past that
+    // group's history, so the delta can never hand it over. For every group
+    // document in this page, send that group's newest records out of band:
+    // enough for a preview and an unread count, and harmless because records
+    // are keyed. These do not move the cursor.
+    const context = [];
+    if (groups.length) {
+      const byGid = new Map();
+      for (const k of groups) byGid.set(store[k].id, []);
+      for (const k of Object.keys(store)) {
+        if (!k.startsWith("msg:") && !k.startsWith("post:")) continue;
+        const bucket = byGid.get(k.split(":")[1]);
+        if (bucket) bucket.push(k);
+      }
+      const sent = new Set(take);
+      for (const list of byGid.values()) {
+        list.sort((a, b) => (store[a].ts || 0) - (store[b].ts || 0));
+        for (const k of list.slice(-20)) if (!sent.has(k)) { sent.add(k); context.push([k, store[k]]); }
+      }
+    }
+    // A cursor older than the deletions still remembered *for one of this
+    // device's groups* cannot be trusted to be complete: tell it to drop what
+    // it holds and pull again. Another group's trimming must not do that, so
+    // the trim point is recorded per group; a cursor beyond the head means this
+    // is not the store it came from.
+    const floor = deletedFloor();
+    const resync = cursor > headSeq() || (cursor > 0 && [...mine].some((g) => cursor < (floor[g] || 0)));
+    let next = cursor;
+    if (truncated) next = seqOf(store[take[take.length - 1]]);
+    else {
+      for (const k of take) next = Math.max(next, seqOf(store[k]));
+      for (const k of groups) next = Math.max(next, seqOf(store[k]));
+      next = Math.max(next, removedMax);
+    }
+    return sendJSON(res, 200, {
+      ok: true, seq: headSeq(), cursor: next,
+      groups: groups.map((k) => [k, store[k]]),
+      items: take.map((k) => [k, store[k]]),
+      context, evicted, removed, truncated, resync,
+    });
+  }
+
+  // ===== LIVE HINT (server-sent events) =====
+  // Not a second way to read: an open stream only ever says "the store moved
+  // on, up to seq N". A device that hears it pulls /api/sync at once instead
+  // of waiting for its next poll. No content crosses the stream, so it cannot
+  // leak anything, and if a proxy or the phone's sleep drops it, polling
+  // carries on exactly as before.
+  if (p === "/api/stream/ticket" && req.method === "POST") {
+    const body = await readBody(req);
+    const key = normKey(body.key); const sessionId = body.sessionId;
+    if (!sessionOk(key, sessionId)) return sendJSON(res, 200, { ok: false, error: "auth" });
+    return sendJSON(res, 200, { ok: true, ticket: mintTicket(key, sessionId) });
+  }
+
+  if (p === "/api/stream" && req.method === "GET") {
+    const tick = ticketOf(url.searchParams.get("ticket"));
+    if (!tick || !sessionOk(tick.key, tick.sessionId)) return sendJSON(res, 403, { ok: false, error: "auth" });
+    if (liveSubs.size >= 200) return sendJSON(res, 503, { ok: false, error: "busy" });
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-store", "Connection": "keep-alive",
+      "X-Accel-Buffering": "no", "Access-Control-Allow-Origin": "*",
+    });
+    res.write(`retry: 3000\nevent: hello\ndata: {"seq":${headSeq()}}\n\n`);
+    if (typeof res.flushHeaders === "function") res.flushHeaders();
+    liveSubs.add(res);
+    let closed = false, lifetime = null;
+    const stop = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(ping); clearTimeout(lifetime); liveSubs.delete(res);
+      try { if (!res.writableEnded) res.end(); } catch {}
+    };
+    const ping = setInterval(() => {
+      if (res.writableEnded) return stop();
+      try { res.write(": ping\n\n"); } catch { stop(); }
+    }, 20000);
+    // Reconnecting is cheaper than tracking a session that can rotate under
+    // us; the browser retries by itself (after `retry: 3000`).
+    lifetime = setTimeout(stop, 55000);
+    res.on("close", stop);
+    return;
+  }
+
   // ===== READS (open — a group id or invite is the capability) =====
   if (p === "/api/get") {
     const key = url.searchParams.get("key");
-    if (isAccountKey(key)) return sendJSON(res, 403, { error: "forbidden" });
+    if (hiddenKey(key)) return sendJSON(res, 403, { error: "forbidden" });
     return sendJSON(res, 200, key in store ? { key, value: store[key] } : null);
   }
   if (p === "/api/mget") {
@@ -750,7 +1065,7 @@ const server = http.createServer(async (req, res) => {
     const since = Number(url.searchParams.get("since")) || 0;
     const items = [];
     for (const k of Object.keys(store)) {
-      if (!k.startsWith(prefix) || isAccountKey(k)) continue;
+      if (!k.startsWith(prefix) || hiddenKey(k)) continue;
       const v = store[k];
       if (since && v) {
         // Newest thing we know about the value: its message time, or a later
@@ -765,7 +1080,7 @@ const server = http.createServer(async (req, res) => {
   }
   if (p === "/api/list") {
     const prefix = url.searchParams.get("prefix") || "";
-    return sendJSON(res, 200, { keys: Object.keys(store).filter((k) => k.startsWith(prefix) && !isAccountKey(k)), prefix });
+    return sendJSON(res, 200, { keys: Object.keys(store).filter((k) => k.startsWith(prefix) && !hiddenKey(k)), prefix });
   }
 
   // Upload one picture as raw bytes. The credentials ride in headers (not the
@@ -797,8 +1112,11 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  // Any other /api/ path is a JSON 404 — it must never fall through to the
-  // static handler, which would answer with index.html.
+  // ===== NOSTR RELAY =====
+  // GET /relay is the NIP-11 document; the WebSocket side is the upgrade
+  // handler below. Both live in relay.js.
+  if (relay.http(req, res)) return;
+
   if (p.startsWith("/api/")) return sendJSON(res, 404, { error: "not-found" });
 
   // ===== STATIC =====
@@ -820,9 +1138,14 @@ const server = http.createServer(async (req, res) => {
   });
 });
 
+// ===== NOSTR RELAY: WEBSOCKET ENDPOINT =====
+// /relay is the only WebSocket path (relay.upgrade answers the rest with a 404).
+server.on("upgrade", relay.upgrade);
+
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`\n  Commons running:`);
   console.log(`    On this device:  http://localhost:${PORT}`);
+  console.log(`    Nostr relay:     ws://localhost:${PORT}/relay`);
   const nets = require("os").networkInterfaces();
   for (const name of Object.keys(nets)) for (const ni of nets[name]) if (ni.family === "IPv4" && !ni.internal)
     console.log(`    On your phone:    http://${ni.address}:${PORT}  (same Wi-Fi)`);

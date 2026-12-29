@@ -19,7 +19,9 @@ Any instructions elsewhere describing TanStack Start, Vite, Convex, or shadcn
 
 | Path | Role |
 | --- | --- |
-| `server.js` | The whole backend: static file server + JSON API + JSON-file store. |
+| `server.js` | The whole backend: static file server + JSON API + JSON-file store. Creates the relay (`createRelay`) and calls its hooks: `syncGroup`, `dropGroup`, `publishMessage`, `announceDelete`, `onEdit`, `forgetMessage`. |
+| `relay.js` | The Nostr relay engine at `/relay`: NIP-01/09/11/29, the bridge to `msg:` records, the limits and the rate budgets. Zero dependencies; gets the store and helpers from `server.js` through `createRelay()` and exposes `init`, `http`, `upgrade`, `handleText` and the hooks. |
+| `nostr.js` | Zero-dependency helpers used by `relay.js`: BIP-340 Schnorr sign/verify over secp256k1 (BigInt) and a minimal RFC 6455 WebSocket server connection. Checked against the official BIP-340 vectors. |
 | `src/app.src.jsx` | **Source of truth for the UI.** JSX, one big file, no imports (reads globals `React` and `lucide`). |
 | `public/app.js` | **Generated** from `src/app.src.jsx`. Never edit by hand. |
 | `public/index.html` | App shell: loads the vendored libs then `app.js`, renders `window.CommunityChat`. |
@@ -28,6 +30,10 @@ Any instructions elsewhere describing TanStack Start, Vite, Convex, or shadcn
 | `tools/smoke.mjs` | Dependency-free API test (needs a running server). |
 | `tools/render-test.mjs` | Loads the real page in jsdom and drives sign-up, community creation, invites, server-backed search, the Settings sheets and login key, the emoji picker, the growing message box, the message menu, editing, replies, pinning, muting, and the Forum tab. |
 | `tools/expiry-test.mjs` | Starts its own server on a seeded store and checks the 30-day expiry of messages and posts, and the cleanup of unclaimed uploads. |
+| `tools/sync-test.mjs` | Starts its own server and checks cross-device sync: cursor pulls, membership scope, paging, deletions, group deletion and the live stream. |
+| `tools/relay-test.mjs` | Starts its own server and checks the Nostr relay from outside: BIP-340 vectors, WebSocket frames, NIP-01/09/11/29, the two-way Commons bridge, access guards, restart, and the bounded state build for old communities. |
+| `SYNC.md` | How devices stay in sync without Nostr: the protocol, its guarantees, and the multi-server path. |
+| `NOSTR.md` | The relay in `relay.js`, wired into `server.js`: connecting, keys, the community ↔ NIP-29 mapping, what is (not) mirrored, limits and storage. |
 | `data.json` | Runtime database. **Never commit** (gitignored). |
 | `images/` | Picture files sent in chat (`IMAGE_DIR` env overrides). **Never commit** (gitignored). |
 
@@ -50,6 +56,8 @@ Verification (with a server running):
 node tools/smoke.mjs http://localhost:8080      # API + access guards
 node tools/render-test.mjs http://localhost:8080 # mounts the UI and signs up
 node tools/expiry-test.mjs                       # starts its own server; checks 30-day expiry
+node tools/sync-test.mjs                         # starts its own server; checks cross-device sync
+node tools/relay-test.mjs                        # starts its own server; checks the Nostr relay
 ```
 
 On Freebuff, the managed preview runs `node server.js` on port 8080; start it
@@ -64,8 +72,14 @@ with `freebuff-preview start`.
 | --- | --- |
 | `account:<16-char key>` | `{ key, createdAt, sessionId }` — **the login credential itself** |
 | `group:<id>` | `{ id, name, createdAt, ownerKey, admins[], members{key:{username,joinedAt,lastNameChange}}, usernames{lowercased→key}, banned[], invite, inviteOnce, pins[] }` |
-| `msg:<gid>:general:<ts>:<uid>` | `{ id, ts, text, anon, author, authorName, gid, replyTo?, image?, poll?, reactions?, editedAt?, updatedAt? }` (or `{ system:true, text }`) |
-| `post:<gid>:<ts>:<uid>` | `{ id, ts, title, text, anon, author, authorName, gid, replies[], editedAt?, updatedAt? }` (a reply is `{ id, ts, text, anon, author, authorName, gid, editedAt? }`) |
+| `msg:<gid>:general:<ts>:<uid>` | `{ id, ts, seq, text, anon, author, authorName, gid, replyTo?, image?, poll?, reactions?, editedAt?, updatedAt? }` (or `{ system:true, text, seq }`) |
+| `post:<gid>:<ts>:<uid>` | `{ id, ts, seq, title, text, anon, author, authorName, gid, replies[], editedAt?, updatedAt? }` (a reply is `{ id, ts, text, anon, author, authorName, gid, editedAt? }`) |
+| `meta:seq` | `number` — the last sync sequence number issued (see **SYNC.md**) |
+| `meta:deleted` | `[{ seq, key, at, members?, evict? }]` — things that went away (deletions, group removals, member evictions), newest last, capped at 4000 |
+| `meta:deletedFloor` | `{ gid: seq }` — per group, the highest seq dropped from that log |
+| `relay:<event id>` | `{ ev, gid?, msgKey?, at }` — one stored Nostr event (see **NOSTR.md**); hidden from `/api/get`, `/api/mget`, `/api/list` |
+| `meta:relay` | `{ sk, pubkey, createdAt }` — the relay's own Nostr keypair (secret; hidden) |
+| `meta:relayGone` | array of deleted relay event ids (tombstones, last 5000; hidden) |
 
 Accounts are anonymous login keys; there is no email/password and no recovery.
 Logging in rotates `sessionId`, which invalidates other devices.
@@ -133,6 +147,38 @@ Reads — open; a group id or invite is the capability:
   nothing while reactions still arrive promptly. Values with neither stamp —
   group documents — are never filtered.)
 - `GET  /api/list?prefix=` → `{ keys }`
+
+Sync (the multi-device path — full spec in **SYNC.md**):
+
+- `GET  /api/sync?key&sessionId&cursor&limit` → `{ ok, seq, cursor, groups, items, context, evicted, removed, truncated, resync }`.
+  Everything numbered after `cursor`, **scoped to the groups the caller is a
+  member of** (groups they are banned from are excluded): changed group
+  documents, chat messages and forum posts as `[key, value]` pairs sorted by
+  `seq`, and the keys deleted since. `limit` is 1–1000 (default 500); when
+  `truncated`, call again with the returned `cursor`. `context` carries the
+  newest 20 records of any group document in the page (so a device that just
+  joined can show a preview) and never moves the cursor. `evicted` lists groups
+  the caller was removed or banned from after their cursor. `resync` means the
+  cursor is unusable (behind the retained deletion log *for one of their
+groups* — trim points are per group — or ahead of the server's head): drop the
+  cache and pull with `cursor=0`.
+- `POST /api/stream/ticket` `{ key, sessionId }` → `{ ok, ticket }` — a 24-hex,
+  one-hour, reusable ticket. `EventSource` cannot send headers, so the login key
+  must not appear in the URL; rotating the session invalidates the ticket.
+- `GET  /api/stream?ticket=` → `text/event-stream`. `event: hello` with the
+  current `seq` on connect, then `event: change` with the new `seq` after every
+  write, and a comment ping every 20 s. Closes after 55 s (`retry: 3000` makes
+  the browser reconnect); at most 200 open at once. **It carries no content** —
+  only the number — so it cannot leak a message. This is a hint to pull, never a
+  second read path.
+
+Nostr relay (WebSocket; full spec in **NOSTR.md**):
+
+- `GET  /relay` (with or without `Accept: application/nostr+json`) → the NIP-11 relay information document (`name`, `self`, `supported_nips`, `limitation`).
+- `GET  /relay` with `Upgrade: websocket` → the relay: NIP-01 (`EVENT`, `REQ`, `CLOSE`; `OK`, `EOSE`, `CLOSED`, `NOTICE`), NIP-09 deletion requests from authors, NIP-29 groups. Any other WebSocket path → HTTP 404.
+- Group state kinds 39000–39002, membership kinds 9000/9001, join/leave 9021/9022, and the two-way bridge to `msg:` records are described in NOSTR.md. A message from a Nostr member is a normal `msg:` record whose author is a 64-character UPPER-CASE hex member key (username `nostr-<8 hex>`), or the account's own key when the author is a Commons account.
+- State for a community that predates the relay is built only when a `REQ` names it with `#d`, and in bounds: at most 10 groups and 60 ms per `REQ`, saved once. A directory query (no `#d`) serves the state that already exists and builds nothing.
+
 - Any other `/api/…` path → JSON `404` (it must never fall through to the static handler)
 
 ### Access rules (important — do not weaken)
@@ -147,8 +193,23 @@ Reads — open; a group id or invite is the capability:
   removed and unknown `/api/…` paths are JSON 404s. That closed the old hole
   where anyone could forge or delete `msg:`/`post:` content directly.
 - `account:*` keys are **invisible** through the read endpoints (`/api/get`,
-  `/api/mget`, `/api/list`). Removing this guard would let anyone enumerate
-  every login key and take over every account.
+  `/api/mget`, `/api/list`), and so are the `meta:*` sync records. Removing this
+  guard would let anyone enumerate every login key and take over every account.
+- `relay:*` records are **invisible** through the read endpoints too: the relay
+  at `/relay` is their only read path, and `meta:relay` (the relay's secret
+  key) is hidden like every other `meta:*` record.
+- **Nostr writes are checked against group membership.** The relay accepts
+  events only for an existing community and only from a pubkey that belongs to
+  it (a Nostr key that joined with a live invite code, or the derived key of a
+  member account). Accepted kinds are 9, 5, 9021, 9022 and ephemeral
+  20000–29999; notes, profiles and moderation events sent by clients are
+  refused. Cheap checks run first (shape, duplicate, tombstone, id, timestamp
+  window, kind, `h` tag, group, membership); only then does the event spend a
+  token from the shared signature budget and get its BIP-340 signature checked,
+  before anything is stored or bridged.
+- **`/api/sync` checks the session *and* membership**, so it hands out only the
+  groups the caller belongs to (this is the one read that is not
+  capability-based; `/api/mget` still is — known issue 1).
 - `group:*` documents are **readable** through the read endpoints (the client
   reads them directly) but **never writable** — all group changes go through
   `/api/group/*`, which check the session and the caller's role. This is what
@@ -162,7 +223,28 @@ Reads — open; a group id or invite is the capability:
   `window.CommunityChat = CommunityChat`. Keep it that way; it is not a module.
 - All reads that need many values use `/api/mget` (one request per poll instead
   of 1 + N).
-- Polling intervals: session 4s, group 3s, messages 2.5s, posts 3s.
+- Polling intervals: session 4s, group 3s, messages 2.5s, posts 3s. On top of
+  them one `EventSource` (`/api/stream`, opened by `liveConnect` in
+  `CommunityChat`) delivers a content-free change hint (coalesced: one pull at
+  once, at most one more 250 ms later), and `useLiveEvent`
+  re-runs the existing pulls when it fires. The stream is only an accelerator:
+  if `EventSource` is missing or blocked, every poll behaves as before.
+- `Home` still warms the list with `slistValues("group:")` plus one
+  `syncRoom` per community, and rooms still use `/api/mget` deltas. The
+  account-wide `/api/sync` is the catch-up path for a client that was offline
+  (and for mirrors); the bundled UI does not call it yet — see SYNC.md §5.
+- The bundled PWA is unchanged by the relay. A message from a Nostr client is
+  written as a normal `msg:` record (author = the member key; for a Nostr-only
+  member that is its 64-character uppercase pubkey), so polls, unread marks,
+  previews and threads treat it like any other message. Only plain text
+  messages are mirrored: anonymous messages, pictures, polls, reactions and
+  forum posts stay in Commons. `dropMessage` also forgets the relay copy, and
+  the message send/edit/delete endpoints plus the group membership changes call
+  the `relay.*` hooks right beside them.
+- A record's `seq` is the server's sync number, **not** a display time: lists
+  are still sorted by `ts` (which is what `WINDOW`, unread marks and previews
+  use). Never derive a cursor from `Date.now()`; a cursor is only ever the
+  `cursor` field `/api/sync` returned.
 - `api.get/post` return `null` on any failure, so callers can `if (r && r.ok)`.
 - The login session lives in **`localStorage`** (`cc_session_v2`, through
   `loadSession`/`saveSession`/`clearSession`), so an installed PWA or a closed
@@ -396,10 +478,24 @@ Reads — open; a group id or invite is the capability:
    invite codes are meant to be shared. Consider requiring an invite to join.
    Also, one-time invites are a single slot (`inviteOnce`), so generating a new
    one invalidates the previous unused one; a per-creator list would fix that.
-5. **Polling** rather than SSE/WebSocket — acceptable at this scale, but the
-   obvious scaling step.
+5. **Polling plus a hint.** `/api/stream` pushes a content-free "something
+   changed" event so devices pull immediately, but the room polls are still the
+   source of truth (and the fallback). Real-time rooms beyond one Node process
+   would need a shared publish channel (e.g. Redis) or a WebSocket fan-out.
 6. `Access-Control-Allow-Origin: *` on the API. Harmless today because there are
    no cookies/credentials, but revisit if auth changes.
+7. **The relay shares the server's weak spots and has its own limits.** No
+   per-IP rate limiting beyond the relay's connection cap: 60 `EVENT` attempts
+   per 10 s per connection, 40 `REQ` messages per 10 s per connection, 150
+   signature checks per 10 s across all connections, 20 connections per IP (200
+   in total), a 2 MB outbound buffer per connection. Up to 20,000 stored relay
+   events; relay records live in `data.json`, so the file grows with them.
+   Reading is open to anyone who can reach the relay: `REQ {"kinds":[9]}`
+   returns recent chat across all communities and `REQ {"kinds":[39000]}`
+   lists them (same as `/api/mget`, known issue 1) — Nostr does not make it
+   more private. Nostr clients cannot moderate yet (use the Commons app for
+   that). An HTTPS deployment needs `wss://` (the relay sits behind the same
+   TLS proxy as the app).
 
 ## Debugging checklist
 

@@ -145,6 +145,49 @@ unused one-time code at a time — generating a new one replaces it.
 - Anonymity hides your name from other members, not from the server: every
   message still records who wrote it for moderation.
 
+## Sync between devices
+
+Every message, post and group change is numbered by the server as it is written
+(one counter, `seq`, that only ever goes up). A device remembers the highest
+number it has seen and can ask for everything above it **for the groups it
+belongs to**, in one request:
+
+    GET /api/sync?key=<key>&sessionId=<session>&cursor=<seq>
+
+That is how a phone that was asleep, or a tab that was closed, catches up with
+what other people's phones wrote — no wall-clock comparison, so two messages in
+the same millisecond cannot be missed. While it is open, a device also holds one
+server-sent event stream (`/api/stream`) that says only "something changed"
+(never the content), so the app can pull at once instead of waiting for its next
+poll. If the stream is blocked, the polls work exactly as before.
+
+See **SYNC.md** for the protocol, its guarantees, and how to run it across more
+than one server — all without Nostr.
+
+## Nostr relay
+
+The same server also speaks Nostr at `/relay` (WebSocket), so any Nostr client
+can read and post in a community:
+
+- Each community is a **NIP-29 group** with the community id as its group id.
+  The relay publishes the group's metadata, admin list and member list itself
+  (kinds 39000–39002), and its General chat is bridged both ways as **kind 9**
+  text messages.
+- A Nostr user joins with a community **invite code** (kind 9021 with a `code`
+  tag), then can post, reply, delete their own messages (kind 5) or leave
+  (kind 9022). Their messages appear in Commons like anyone else's, and
+  messages sent in Commons appear to Nostr clients, signed with a key derived
+  from the author's account key.
+- Reading is open, like the rest of Commons today: any client can list
+  communities and read their chat; only writing needs membership. Anonymous
+  messages, pictures, polls, reactions, pins and forum posts stay in Commons.
+  The relay does not create communities or accept moderation events.
+- `GET /relay` returns the NIP-11 relay information document. State for a
+  community that predates the relay is created on the first request that names
+  it (`#d` tag), a few groups per request; a directory query does not build it.
+
+See **NOSTR.md** for the event mapping, keys, limits and the test suite.
+
 ## Run it
 
     node server.js
@@ -177,8 +220,10 @@ With a server running:
     node tools/smoke.mjs http://localhost:8080       # API, auth, pins, search
     node tools/render-test.mjs http://localhost:8080 # loads the real page in jsdom and drives it
     node tools/expiry-test.mjs                       # starts its own server; checks the 30-day deletion
+    node tools/sync-test.mjs                         # starts its own server; checks cross-device sync
+    node tools/relay-test.mjs                        # starts its own server; checks the Nostr relay at /relay
 
-Both exit non-zero on failure. See **HANDOFF.md** for the architecture, data
+All exit non-zero on failure. See **HANDOFF.md** for the architecture, data
 model, full API reference, and access rules.
 
 ## Install as an app (PWA)

@@ -118,6 +118,86 @@ async function syncRoom(prefix, forceFull) {
   if (full) roomFullAt.set(prefix, Date.now());
   return next;
 }
+const live = { seq: 0, subs: /* @__PURE__ */ new Set(), src: null, session: null, gen: 0, retry: null, timer: null, again: false };
+const liveFire = () => {
+  for (const fn of live.subs) {
+    try {
+      fn();
+    } catch {
+    }
+  }
+};
+const liveBump = (seq) => {
+  const n = Number(seq) || 0;
+  if (n === live.seq) return;
+  live.seq = n;
+  if (live.timer) {
+    live.again = true;
+    return;
+  }
+  liveFire();
+  live.timer = setTimeout(() => {
+    live.timer = null;
+    if (live.again) {
+      live.again = false;
+      liveFire();
+    }
+  }, 250);
+};
+const liveSeqOf = (e) => {
+  try {
+    return JSON.parse(e.data).seq || 0;
+  } catch {
+    return 0;
+  }
+};
+function liveDisconnect() {
+  live.gen++;
+  if (live.retry) {
+    clearTimeout(live.retry);
+    live.retry = null;
+  }
+  if (live.src) {
+    try {
+      live.src.close();
+    } catch {
+    }
+    live.src = null;
+  }
+}
+async function liveConnect(session) {
+  liveDisconnect();
+  live.session = session;
+  if (!session || typeof window.EventSource !== "function") return;
+  const gen = live.gen;
+  const t = await api.post("/api/stream/ticket", { key: session.key, sessionId: session.sessionId });
+  if (gen !== live.gen || !t || !t.ok || !t.ticket) return;
+  try {
+    const src = new window.EventSource("/api/stream?ticket=" + encodeURIComponent(t.ticket));
+    src.addEventListener("hello", (e) => liveBump(liveSeqOf(e)));
+    src.addEventListener("change", (e) => liveBump(liveSeqOf(e)));
+    src.addEventListener("error", () => {
+      if (src.readyState === 2) live.retry = setTimeout(() => liveConnect(live.session), 2e3);
+    });
+    live.src = src;
+  } catch {
+    live.src = null;
+  }
+}
+function useLiveEvent(fn) {
+  useEffect(() => {
+    const run = () => {
+      try {
+        fn();
+      } catch {
+      }
+    };
+    live.subs.add(run);
+    return () => {
+      live.subs.delete(run);
+    };
+  }, [fn]);
+}
 const SK = "cc_session_v2";
 const readSession = (store) => {
   try {
@@ -278,6 +358,10 @@ function CommunityChat() {
     };
   }, [session]);
   useEffect(() => {
+    liveConnect(session);
+    return liveDisconnect;
+  }, [session && session.key, session && session.sessionId]);
+  useEffect(() => {
     const onStorage = (e) => {
       if (e.key === SK && !loadSession()) {
         setSess(null);
@@ -386,6 +470,7 @@ function Home({ session, pendingInvite, clearInvite, onOpen, onLogout }) {
     const t = setInterval(refresh, 4e3);
     return () => clearInterval(t);
   }, [refresh]);
+  useLiveEvent(refresh);
   useEffect(() => {
     if (pendingInvite) setJoining(true);
   }, [pendingInvite]);
@@ -465,6 +550,7 @@ function GroupApp({ session, group, setGroup, tab, setTab, onLeave, onLogout }) 
     const t = setInterval(reloadGroup, 3e3);
     return () => clearInterval(t);
   }, [reloadGroup]);
+  useLiveEvent(reloadGroup);
   if (needsName) return /* @__PURE__ */ React.createElement(UsernamePicker, { session, group, onSet: (g) => setGroup(g), onLeave });
   return /* @__PURE__ */ React.createElement("div", { style: S.screen }, /* @__PURE__ */ React.createElement("div", { "data-role": "group-header", style: S.groupHeader }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 4, minWidth: 0 } }, /* @__PURE__ */ React.createElement("button", { style: S.iconBtn, title: "Back to your communities", onClick: onLeave }, /* @__PURE__ */ React.createElement(ChevronLeft, { size: 20 })), /* @__PURE__ */ React.createElement("div", { style: { minWidth: 0, lineHeight: 1.25 } }, /* @__PURE__ */ React.createElement("div", { "data-role": "group-name", style: { fontWeight: 700, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, group.name), /* @__PURE__ */ React.createElement("button", { style: { ...S.nameBtn, maxWidth: "100%", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", display: "block" }, title: "Change your username", onClick: () => setChangingName(true) }, me.username, " \u270E", isOwner ? " \xB7 owner" : isAdmin ? " \xB7 admin" : ""))), /* @__PURE__ */ React.createElement("button", { "data-role": "member-count", style: S.memberCountBtn, title: "See members", onClick: () => setShowMembers(true) }, /* @__PURE__ */ React.createElement(Users, { size: 14 }), memberCount, " member", memberCount === 1 ? "" : "s"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 2 } }, /* @__PURE__ */ React.createElement(
     "button",
@@ -577,6 +663,7 @@ function useItems(prefix, ms = 2500) {
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [poll, ms]);
+  useLiveEvent(poll);
   const mutate = useCallback((fn) => {
     const next = fn(roomCache.get(prefix) || []);
     if (!next) return;

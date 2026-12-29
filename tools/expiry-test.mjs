@@ -56,7 +56,7 @@ try {
   ok("an unclaimed upload older than an hour is deleted", !fs.existsSync(stray));
 } finally {
   srv.kill();
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 console.log(`\n${pass} passed, ${fail} failed\n`);
 process.exit(fail ? 1 : 0);
